@@ -81,6 +81,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/board/audio.h>
 #include <vm/vm_kern.h>
@@ -401,7 +402,8 @@ static bool clock_on, group_on, port_on;
 static bool
 afe_clock(bool on)
 {
-	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * SLOTS, CLOCK_INVERT_COUPLE_NO, 0, on };
+	bool is_r8q = strcmp(hakios_board()->name, "r8q") == 0;
+	struct afe_clock_set clock = { 1, CLOCK_TDM_IBIT, RATE * SLOT_BITS * (is_r8q ? 4u : SLOTS), is_r8q ? 1u : CLOCK_INVERT_COUPLE_NO, 0, on };
 
 	return afe_service_param(on ? "the TDM bit clock at 3.072 MHz, on" : "the TDM bit clock, off", AFE_MODULE_CLOCK_SET,
 	           AFE_PARAM_ID_CLOCK_SET, &clock, sizeof(clock));
@@ -410,15 +412,16 @@ afe_clock(bool on)
 static bool
 afe_on(void)
 {
+	bool is_r8q = strcmp(hakios_board()->name, "r8q") == 0;
 	struct afe_group_tdm group = {
-		.version = 1, .group = GROUP, .ports = { PORT, GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
+		.version = 1, .group = GROUP, .ports = { PORT, is_r8q ? PORT_INVALID : GROUP_OTHER_PORT, PORT_INVALID, PORT_INVALID, PORT_INVALID,
 		                                         PORT_INVALID, PORT_INVALID, PORT_INVALID },
-		.channels = SLOTS, .rate = RATE, .bits = SLOT_BITS, .slots = SLOTS, .slot_bits = SLOT_BITS, .slot_mask = 3,
+		.channels = is_r8q ? 4u : SLOTS, .rate = RATE, .bits = SLOT_BITS, .slots = is_r8q ? 4u : SLOTS, .slot_bits = SLOT_BITS, .slot_mask = is_r8q ? 0x0fu : 3u,
 	};
 	struct afe_group_enable enable = { GROUP, 1 };
 	struct afe_tdm tdm = {
 		.version = 1, .channels = 2, .rate = RATE, .bits = PORT_BITS, .data_format = 0, .sync_mode = 0, .sync_source = 1,
-		.slots = SLOTS, .data_out = 0, .invert_sync = 1, .data_delay = 1, .slot_bits = SLOT_BITS, .slot_mask = 3,
+		.slots = is_r8q ? 4u : SLOTS, .data_out = 0, .invert_sync = is_r8q ? 0u : 1u, .data_delay = 1, .slot_bits = SLOT_BITS, .slot_mask = 3,
 	};
 	struct afe_slot_mapping mapping = { .version = 1, .channels = 2, .bits = PORT_BITS, .align = 0,
 		                            .offsets = { 0, 4, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff } };
@@ -1369,6 +1372,9 @@ watch(void)
 /* ---- the whole ---------------------------------------------------------------------------------------- */
 
 static bool running, taken_down;
+static char sound_status_buf[160] = "not started";
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_STRING(_kern_hakios, OID_AUTO, sound_status, CTLFLAG_RD | CTLFLAG_LOCKED, sound_status_buf, 0, "sound bringup status");
 
 static void
 take_down(void)
@@ -1430,7 +1436,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	if (level >= 3) {
 		acf = hakios_adsp_fw_file("aw882xx_acf.bin", &acf_size);
-		if (acf == NULL) {
+		if (acf == NULL && strcmp(hakios_board()->name, "r8q") != 0) {
 			say("sound: no aw882xx_acf.bin in fw/ of the small image nor /fw of the root: put the phone's "
 			    "/vendor/firmware/aw882xx_acf.bin into firmware/BOARD/fw/ (iOS 26/27) or fw-audio/ (16.5)\n");
 			goto out;
@@ -1468,11 +1474,12 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	if (level == 4) {
 		thread_t feeder;
 
+		snprintf(sound_status_buf, sizeof(sound_status_buf), "level4 preparing speakers port=%d", port_on);
 		announce("the amplifiers, set up from Android's Music profile, powered down until Darwin plays");
 		if (!hakios_speaker_prepare(acf, acf_size)) {
 			goto out;
 		}
-		hakios_adsp_fw_free(acf, acf_size);
+		if (acf != NULL) hakios_adsp_fw_free(acf, acf_size);
 		acf = NULL;
 		if (stopping) {
 			/* (the run ended while this was being set up: take_down() waits for the lock, and puts it all back) */
@@ -1488,6 +1495,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_deallocate(feeder);
 		watcher_runs = true;
 		hakios_audio_set_sink("the speakers (the audio DSP, board/sound.c)", darwin_sink);
+		snprintf(sound_status_buf, sizeof(sound_status_buf), "ACTIVE level=4 port=%d below=%u", port_on, below);
 		say("sound: WHAT DARWIN PLAYS GOES TO THE SPEAKERS from here on, %u.%03u dB under Android's level, until the run ends\n",
 		    below / 8, below % 8 * 125);
 		say("sound: through the guard (board/guard.c): %u.%03u dB of gain first (sound_gain), then high-pass at 200 Hz; peaks "
@@ -1521,10 +1529,11 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	space_faults();
 out:
 	if (acf != NULL) {
-		hakios_adsp_fw_free(acf, acf_size);
+		if (acf != NULL) hakios_adsp_fw_free(acf, acf_size);
 	}
 	lck_mtx_unlock(&sound_lock);
 	take_down();
+	snprintf(sound_status_buf, sizeof(sound_status_buf), "%s level=%u port=%d last=%s", ok ? "DONE" : "SHORT", level, port_on, last_write);
 	say("sound: %s; last: %s\n", ok ? "LEVEL DONE" : "STOPPED SHORT", last_write);
 	thread_terminate(current_thread());
 }
@@ -1548,7 +1557,7 @@ hakios_sound_dsp_up(void)
 		level = 0;
 		return;
 	}
-	tlmm.phys = hakios_board()->pins.tlmm;
+	tlmm.phys = (strcmp(hakios_board()->name, "r8q") == 0) ? 0x0f100000u : hakios_board()->pins.tlmm;
 	apps_smmu.phys = hakios_board()->smmu.apps;
 	if (level > 4) {
 		level = 4;

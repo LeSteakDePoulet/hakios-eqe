@@ -90,6 +90,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/board/input.h>
 #include <sys/vnode.h>
@@ -800,9 +801,12 @@ root_file(const char *name, uint64_t *size)
 	if (rootvnode == NULLVP) {
 		return NULL;
 	}
-	snprintf(path, sizeof(path), "/%s/%s", adsp_firmware, name);
+	snprintf(path, sizeof(path), "/private/var/jb/%s/%s", adsp_firmware, name);
 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
-		return NULL;
+		snprintf(path, sizeof(path), "/%s/%s", adsp_firmware, name);
+		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+			return NULL;
+		}
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);
@@ -1033,6 +1037,9 @@ step_mailbox(void)
 static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
+static char adsp_status_buf[160] = "not started";
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_STRING(_kern_hakios, OID_AUTO, adsp_status, CTLFLAG_RD | CTLFLAG_LOCKED, adsp_status_buf, 0, "ADSP bringup status");
 static bool stopped_by_its_word;
 static uint32_t our_item;
 static bool smp2p_agreed, smp2p_restart_acks, smp2p_restart_acked;
@@ -1266,25 +1273,39 @@ step_image(void)
 	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
 	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *to8 = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t msz = image.segment[s].memory_size;
+		uint32_t fsz = image.segment[s].file_size;
+		uint32_t i = 0;
 
-		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
-			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
-			return false;
+		if ((image.segment[s].at & 7) == 0) {
+			volatile uint64_t *to64 = (volatile uint64_t *)to8;
+			for (; i + 8 <= msz; i += 8) {
+				to64[i / 8] = segment_word(s, i);
+			}
 		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
+		for (; i < msz; i++) {
+			to8[i] = (i < fsz) ? image.segment[s].file[i] : 0;
 		}
-		written += image.segment[s].file_size;
-		cleared += image.segment[s].memory_size - image.segment[s].file_size;
+		written += fsz;
+		cleared += msz - fsz;
 	}
 	hakios_barrier();
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+		volatile uint8_t *from8 = (volatile uint8_t *)dsp_memory + image.segment[s].at;
+		uint32_t msz = image.segment[s].memory_size;
+		uint32_t fsz = image.segment[s].file_size;
+		uint32_t i = 0;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		if ((image.segment[s].at & 7) == 0) {
+			volatile uint64_t *from64 = (volatile uint64_t *)from8;
+			for (; i + 8 <= msz; i += 8) {
+				wrong += from64[i / 8] != segment_word(s, i);
+			}
+		}
+		for (; i < msz; i++) {
+			uint8_t expect = (i < fsz) ? image.segment[s].file[i] : 0;
+			wrong += from8[i] != expect;
 		}
 	}
 	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
@@ -1304,18 +1325,18 @@ static struct block smem_lock = { "shared memory's lock", 0, 0x1000 }; /* where:
 
 /* Our item made in the partition, as Linux's qcom_smem_alloc_private() makes one (board/wifi.c: our_item_make()). */
 static bool
-our_item_make(uint32_t partition)
+smem_item_make(uint32_t partition, uint16_t item_id, uint32_t raw_size)
 {
 	struct smem_partition header;
 	struct smem_entry entry;
-	const uint32_t item_size = (sizeof(struct smp2p) + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
+	const uint32_t item_size = (raw_size + 7) & ~7u, need_bytes = sizeof(entry) + item_size;
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
 	lck_mtx_lock(&hakios_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
-	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, ITEM_SMP2P_OURS, item_size, need_bytes);
+	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item_id, item_size, need_bytes);
 	snprintf(last_write, sizeof(last_write), "step %u took the shared memory's lock", step);
 	for (uint32_t ms = 0; ms <= 1000; ms++) {
 		wr(smem_lock.base + LOCK_OWNER, LOCK_US);
@@ -1336,7 +1357,7 @@ our_item_make(uint32_t partition)
 		goto out;
 	}
 	for (at = sizeof(header); at < header.free_uncached;) {
-		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == ITEM_SMP2P_OURS ||
+		if (!smem_peek(partition + at, &entry, sizeof(entry)) || entry.canary != SMEM_CANARY || entry.item == item_id ||
 		    entry.size > header.size) {
 			break;
 		}
@@ -1351,9 +1372,9 @@ our_item_make(uint32_t partition)
 		printf("adsp: %u: no room: %u bytes wanted, %u free: nothing is written\n", step, need_bytes, header.free_cached - at);
 		goto out;
 	}
-	smem_poke(partition + at, SMEM_CANARY | ITEM_SMP2P_OURS << 16);
+	smem_poke(partition + at, SMEM_CANARY | item_id << 16);
 	smem_poke(partition + at + 4, item_size);
-	smem_poke(partition + at + 8, item_size - (uint32_t)sizeof(struct smp2p));
+	smem_poke(partition + at + 8, item_size - raw_size);
 	smem_poke(partition + at + 12, 0);
 	hakios_barrier();
 	smem_poke(partition + __offsetof(struct smem_partition, free_uncached), at + need_bytes);
@@ -1364,6 +1385,13 @@ out:
 	printf("adsp: %u: the lock is released (it reads %u)\n", step, rd(smem_lock.base + LOCK_OWNER));
 	lck_mtx_unlock(&hakios_smem_alloc_lock);
 	return made;
+}
+
+
+static bool
+our_item_make(uint32_t partition)
+{
+	return smem_item_make(partition, ITEM_SMP2P_OURS, (uint32_t)sizeof(struct smp2p));
 }
 
 static void glink_reset(void);
@@ -1421,6 +1449,19 @@ step_our_item(void)
 		return false;
 	}
 	show_words("our item reads back", &ours);
+	{
+		uint32_t gsz = 0, gdesc = smem_item(478, &gsz);
+		if (gdesc == 0 && smem_item_make(partition, 478, 32)) {
+			gdesc = smem_item(478, &gsz);
+			if (gdesc != 0) {
+				for (uint32_t off = 0; off < 32; off += 4) smem_poke(gdesc + off, 0);
+				hakios_barrier();
+			}
+		}
+		if (smem_item(479, &gsz) == 0) {
+			(void)smem_item_make(partition, 479, 16384);
+		}
+	}
 	glink_reset();
 	return true;
 }
@@ -3057,10 +3098,19 @@ step_queues(void)
 	uint32_t head, tail;
 
 	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
-	if (!glink_find()) {
-		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
-		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
-		return false;
+	{
+		bool found_q = false;
+		for (unsigned tries = 0; tries < 30; tries++) {
+			if (glink_find()) { found_q = true; break; }
+			sleep_ms(100);
+		}
+		if (!found_q) {
+			snprintf(last_write, sizeof(last_write), "glink d=%#x o=%#x(%u) t=%#x(%u)",
+			    glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
+			printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
+			    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
+			return false;
+		}
 	}
 	head = smem_word(glink.descriptor + GLINK_THEIR_HEAD);
 	tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
@@ -3303,15 +3353,28 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	uint64_t began = now_us();
 	unsigned services = 0;
 
-	/* (the firmware may be on the root file system, which is not mounted yet when this begins: a minute at most) */
+	/* (the firmware may be on the root or /private/var file system, which is not mounted yet when this begins: a minute at most) */
 	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
 		sleep_ms(200);
+	}
+	if (rootvnode != NULLVP) {
+		char fwpath[96];
+		snprintf(fwpath, sizeof(fwpath), "/private/var/jb/%s/adsp.mdt", adsp_firmware);
+		for (unsigned waited = 0; waited < 150; waited++) {
+			vnode_t vn = NULLVP;
+			if (vnode_lookup(fwpath, 0, &vn, vfs_context_kernel()) == 0) {
+				vnode_put(vn);
+				break;
+			}
+			sleep_ms(200);
+		}
 	}
 	run_steps();
 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 		services += qrtr_servers[i].there;
 	}
 	if (step == STEPS && dsp_started) {
+		snprintf(adsp_status_buf, sizeof(adsp_status_buf), "UP step=%u/%u peer=%u svcs=%u", step, (unsigned)STEPS, qrtr_peer, services);
 		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
 		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
 		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, board/sound.c) */
@@ -3320,6 +3383,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 		hakios_fastrpc_dsp_up();        /* (boot-arg sensors=1: its sensors' domain served its files: board/fastrpc.c) */
 		hakios_ssc_dsp_up(&qrtr_ops);   /* (boot-arg sensors=1: the motion sensors, from its sensor hub: board/ssc.c) */
 	} else {
+		snprintf(adsp_status_buf, sizeof(adsp_status_buf), "FAIL step=%u/%u started=%d last=%s", step + 1, (unsigned)STEPS, dsp_started, last_write);
 		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
 		    last_write);
 	}
